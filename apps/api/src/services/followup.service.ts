@@ -1,5 +1,11 @@
 import { getModelByIdOrModelId, getPublicModels } from './model.service.js';
-import { getChatUrlCandidates } from './chat.service.js';
+import {
+  isResponsesChannel,
+  getChatUrlCandidates,
+  getResponsesUrlCandidates,
+  buildResponsesRequestPayload,
+  readResponsesText,
+} from './upstream-protocol.js';
 
 export async function generateFollowUpSuggestions(
   contextQuestion: string,
@@ -23,7 +29,14 @@ export async function generateFollowUpSuggestions(
     }
 
     const cleanBaseUrl = targetModel.channel_base_url.replace(/\/+$/, '');
-    const chatUrls = getChatUrlCandidates(cleanBaseUrl);
+    const useResponsesApi = isResponsesChannel(
+      targetModel.channel_type,
+      cleanBaseUrl,
+      targetModel.channel_config_json
+    );
+    const upstreamUrls = useResponsesApi
+      ? getResponsesUrlCandidates(cleanBaseUrl)
+      : getChatUrlCandidates(cleanBaseUrl);
     const apiKey = targetModel.channel_api_key;
     const modelName = targetModel.real_model_id || targetModel.model_id;
 
@@ -36,23 +49,43 @@ export async function generateFollowUpSuggestions(
 【用户提问】：${contextQuestion.slice(0, 300)}
 【助手回答】：${contextAnswer.slice(0, 500)}`;
 
+    const requestBody = useResponsesApi
+      ? buildResponsesRequestPayload({
+          model: modelName,
+          messages: [
+            {
+              role: 'system',
+              content: '你是一个高效的追问建议生成助手，请严格按要求输出 3 行简短追问。',
+            },
+            { role: 'user', content: prompt },
+          ],
+          stream: true,
+          store: false,
+        })
+      : {
+          model: modelName,
+          messages: [{ role: 'user', content: prompt }],
+          temperature: 0.6,
+          max_tokens: 1000,
+        };
+
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'api-key': apiKey,
+      Authorization: `Bearer ${apiKey}`,
+    };
+    if (useResponsesApi) {
+      requestHeaders['Accept'] = 'text/event-stream, application/json';
+    }
+
     let upstreamRes: Response | null = null;
 
-    for (const url of chatUrls) {
+    for (const url of upstreamUrls) {
       try {
         upstreamRes = await fetch(url, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'api-key': apiKey,
-            Authorization: `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model: modelName,
-            messages: [{ role: 'user', content: prompt }],
-            temperature: 0.6,
-            max_tokens: 1000,
-          }),
+          headers: requestHeaders,
+          body: JSON.stringify(requestBody),
           signal: AbortSignal.timeout(30000), // 30s timeout for deep thinking models
         });
 
@@ -66,8 +99,13 @@ export async function generateFollowUpSuggestions(
 
     if (!upstreamRes || !upstreamRes.ok) return [];
 
-    const json = (await upstreamRes.json()) as any;
-    const rawContent: string = json.choices?.[0]?.message?.content || json.choices?.[0]?.message?.reasoning_content || '';
+    let rawContent = '';
+    if (useResponsesApi) {
+      rawContent = await readResponsesText(upstreamRes);
+    } else {
+      const json = (await upstreamRes.json()) as any;
+      rawContent = json.choices?.[0]?.message?.content || json.choices?.[0]?.message?.reasoning_content || '';
+    }
     
     const lines = rawContent
       .split('\n')

@@ -1,5 +1,6 @@
 import { db } from '../db/sqlite.js';
 import crypto from 'node:crypto';
+import { getModelsUrlCandidates } from './upstream-protocol.js';
 
 export interface Channel {
   id: string;
@@ -100,13 +101,9 @@ export function deleteChannel(id: string): boolean {
 
 export async function testChannelConnection(channel: Channel): Promise<{ success: boolean; latencyMs: number; message: string }> {
   const startTime = Date.now();
-  let cleanBaseUrl = channel.base_url.replace(/\/+$/, '');
 
   try {
-    const urlsToTry = [
-      cleanBaseUrl.endsWith('/models') ? cleanBaseUrl : `${cleanBaseUrl}/models`,
-      cleanBaseUrl.endsWith('/v1') ? `${cleanBaseUrl}/models` : `${cleanBaseUrl}/v1/models`,
-    ];
+    const urlsToTry = getModelsUrlCandidates(channel.base_url);
 
     let lastError = '';
     for (const url of urlsToTry) {
@@ -140,11 +137,7 @@ export async function testChannelConnection(channel: Channel): Promise<{ success
 }
 
 export async function fetchChannelUpstreamModels(channel: Channel): Promise<string[]> {
-  let cleanBaseUrl = channel.base_url.replace(/\/+$/, '');
-  const urlsToTry = [
-    cleanBaseUrl.endsWith('/models') ? cleanBaseUrl : `${cleanBaseUrl}/models`,
-    cleanBaseUrl.endsWith('/v1') ? `${cleanBaseUrl}/models` : `${cleanBaseUrl}/v1/models`,
-  ];
+  const urlsToTry = getModelsUrlCandidates(channel.base_url);
 
   let lastStatus = 0;
   let lastErrText = '';

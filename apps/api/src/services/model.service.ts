@@ -50,9 +50,19 @@ export function getAllAdminModels(): ModelEntity[] {
   return stmt.all() as unknown as ModelEntity[];
 }
 
-export function getModelByIdOrModelId(identifier: string): (ModelEntity & { channel_base_url: string; channel_api_key: string }) | undefined {
+export function getModelByIdOrModelId(
+  identifier: string
+):
+  | (ModelEntity & {
+      channel_base_url: string;
+      channel_api_key: string;
+      channel_type: string;
+      channel_config_json?: string;
+    })
+  | undefined {
   const stmt = db.prepare(`
-    SELECT m.*, c.base_url as channel_base_url, c.api_key as channel_api_key, c.name as channel_name, c.priority as channel_priority
+    SELECT m.*, c.base_url as channel_base_url, c.api_key as channel_api_key, c.type as channel_type,
+           c.config_json as channel_config_json, c.name as channel_name, c.priority as channel_priority
     FROM models m
     LEFT JOIN channels c ON m.channel_id = c.id
     WHERE (m.id = ? OR m.model_id = ?) AND m.is_active = 1 AND c.status = 1

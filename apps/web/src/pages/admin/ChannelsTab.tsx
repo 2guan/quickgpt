@@ -20,6 +20,19 @@ import {
   Layers,
 } from 'lucide-react';
 
+const CHANNEL_TYPE_OPTIONS = [
+  { value: 'openai', label: 'OpenAI 兼容 (/v1/chat/completions)', badge: 'OpenAI Chat' },
+  { value: 'openai_responses', label: 'OpenAI Responses (/v1/responses)', badge: 'Responses API' },
+  { value: 'anthropic', label: 'Claude / Anthropic', badge: 'Anthropic' },
+  { value: 'gemini', label: 'Google Gemini', badge: 'Gemini' },
+  { value: 'deepseek', label: 'DeepSeek', badge: 'DeepSeek' },
+  { value: 'custom', label: '自定义中转', badge: 'Custom' },
+] as const;
+
+const CHANNEL_TYPE_BADGE_MAP: Record<string, string> = Object.fromEntries(
+  CHANNEL_TYPE_OPTIONS.map((opt) => [opt.value, opt.badge])
+);
+
 export const ChannelsTab: React.FC = () => {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(true);
@@ -243,11 +256,11 @@ export const ChannelsTab: React.FC = () => {
           className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 outline-hidden"
         >
           <option value="">全部渠道协议</option>
-          <option value="openai">OpenAI 兼容</option>
-          <option value="anthropic">Claude / Anthropic</option>
-          <option value="gemini">Google Gemini</option>
-          <option value="deepseek">DeepSeek 官方</option>
-          <option value="custom">自定义中转</option>
+          {CHANNEL_TYPE_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
         </select>
 
         <select
@@ -354,8 +367,14 @@ export const ChannelsTab: React.FC = () => {
 
                       {/* Type */}
                       <td className="px-4 py-3">
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 uppercase">
-                          {chan.type}
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                            chan.type === 'openai_responses' || chan.type === 'responses'
+                              ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-800'
+                              : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 uppercase'
+                          }`}
+                        >
+                          {CHANNEL_TYPE_BADGE_MAP[chan.type] || chan.type}
                         </span>
                       </td>
 
@@ -517,18 +536,18 @@ export const ChannelsTab: React.FC = () => {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    协议类型
+                    协议类型 / 接口格式
                   </label>
                   <select
                     value={editingChannel.type || 'openai'}
                     onChange={(e) => setEditingChannel({ ...editingChannel, type: e.target.value })}
                     className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-100 outline-hidden"
                   >
-                    <option value="openai">OpenAI 兼容</option>
-                    <option value="anthropic">Claude / Anthropic</option>
-                    <option value="gemini">Google Gemini</option>
-                    <option value="deepseek">DeepSeek</option>
-                    <option value="custom">自定义中转</option>
+                    {CHANNEL_TYPE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
 
@@ -544,6 +563,10 @@ export const ChannelsTab: React.FC = () => {
                   />
                 </div>
               </div>
+
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                若上游渠道提示已停用 <code className="font-mono">/v1/chat/completions</code> 或要求使用 Codex / Responses API，请选择 <strong className="text-violet-600 dark:text-violet-400">OpenAI Responses (/v1/responses)</strong>（其余渠道保持 <code className="font-mono">OpenAI 兼容</code> 调用 <code className="font-mono">/v1/chat/completions</code>）。
+              </p>
 
               <div className="flex items-center gap-2 pt-1">
                 <input

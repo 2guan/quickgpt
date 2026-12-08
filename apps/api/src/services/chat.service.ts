@@ -12,6 +12,17 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import { getGeneratedImageResults } from './image-generation.js';
+import {
+  isResponsesChannel,
+  getChatUrlCandidates,
+  getResponsesUrlCandidates,
+  buildResponsesRequestPayload,
+  extractResponsesPayload,
+  createResponsesStreamParser,
+  ResponsesStreamChunk,
+} from './upstream-protocol.js';
+
+export { getChatUrlCandidates };
 
 export interface ConversationEntity {
   id: string;
@@ -160,6 +171,8 @@ export interface ModelWithChannelCandidate {
   channel_name: string;
   channel_base_url: string;
   channel_api_key: string;
+  channel_type: string;
+  channel_config_json?: string;
   channel_priority: number;
 }
 
@@ -170,20 +183,14 @@ export interface ModelWithChannelCandidate {
 export function getModelCandidates(modelId: string): ModelWithChannelCandidate[] {
   const stmt = db.prepare(`
     SELECT m.*, c.id as channel_id, c.name as channel_name, c.base_url as channel_base_url, 
-           c.api_key as channel_api_key, c.priority as channel_priority
+           c.api_key as channel_api_key, c.type as channel_type, c.config_json as channel_config_json,
+           c.priority as channel_priority
     FROM models m
     JOIN channels c ON m.channel_id = c.id
     WHERE (m.model_id = ? OR m.id = ?) AND m.is_active = 1 AND c.status = 1
     ORDER BY c.priority DESC, m.order_index ASC, m.created_at ASC
   `);
   return stmt.all(modelId, modelId) as unknown as ModelWithChannelCandidate[];
-}
-
-export function getChatUrlCandidates(baseUrl: string): string[] {
-  let clean = baseUrl.replace(/\/+$/, '');
-  if (clean.endsWith('/chat/completions')) return [clean];
-  if (clean.endsWith('/v1')) return [`${clean}/chat/completions`];
-  return [`${clean}/v1/chat/completions`, `${clean}/chat/completions`];
 }
 
 function getImageGenUrlCandidates(baseUrl: string): string[] {
@@ -1341,33 +1348,55 @@ export async function handleStreamChat({
   for (let candidateIdx = 0; candidateIdx < validCandidates.length; candidateIdx++) {
     const candidate = validCandidates[candidateIdx];
     const candidateStartTime = Date.now();
-    const chatUrls = getChatUrlCandidates(candidate.channel_base_url);
+    const useResponsesApi = isResponsesChannel(
+      candidate.channel_type,
+      candidate.channel_base_url,
+      candidate.channel_config_json
+    );
+    const upstreamUrls = useResponsesApi
+      ? getResponsesUrlCandidates(candidate.channel_base_url)
+      : getChatUrlCandidates(candidate.channel_base_url);
+    const targetModelName = candidate.real_model_id || candidate.model_id;
+    const requestBody = useResponsesApi
+      ? buildResponsesRequestPayload({
+          model: targetModelName,
+          messages: payloadMessages,
+          stream: true,
+          store: false,
+        })
+      : {
+          model: targetModelName,
+          messages: payloadMessages,
+          stream: true,
+          temperature: 0.7,
+        };
+    const requestHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${candidate.channel_api_key}`,
+    };
+    if (useResponsesApi) {
+      requestHeaders['Accept'] = 'text/event-stream, application/json';
+    }
+
     let upstreamRes: Response | null = null;
     let channelErrorText = '';
 
-    for (const chatUrl of chatUrls) {
+    for (let urlIdx = 0; urlIdx < upstreamUrls.length; urlIdx++) {
+      const upstreamUrl = upstreamUrls[urlIdx];
       try {
-        upstreamRes = await fetch(chatUrl, {
+        upstreamRes = await fetch(upstreamUrl, {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${candidate.channel_api_key}`,
-          },
-          body: JSON.stringify({
-            model: candidate.real_model_id || candidate.model_id,
-            messages: payloadMessages,
-            stream: true,
-            temperature: 0.7,
-          }),
+          headers: requestHeaders,
+          body: JSON.stringify(requestBody),
         });
 
-        if (upstreamRes.status === 404 && chatUrls.indexOf(chatUrl) < chatUrls.length - 1) {
+        if (upstreamRes.status === 404 && urlIdx < upstreamUrls.length - 1) {
           continue;
         }
         break;
       } catch (err: any) {
         channelErrorText = err.message;
-        if (chatUrls.indexOf(chatUrl) < chatUrls.length - 1) {
+        if (urlIdx < upstreamUrls.length - 1) {
           continue;
         }
       }
@@ -1378,7 +1407,15 @@ export async function handleStreamChat({
       let parsedErr = upstreamRes ? `上游返回 HTTP ${upstreamRes.status}` : `连接失败: ${channelErrorText}`;
       try {
         const errJson = JSON.parse(rawErr);
-        parsedErr = errJson.error?.message || errJson.error || errJson.message || parsedErr;
+        if (typeof errJson.error === 'string' && errJson.error) {
+          parsedErr = errJson.error;
+        } else if (errJson.error && typeof errJson.error === 'object') {
+          parsedErr = errJson.error.message || JSON.stringify(errJson.error);
+        } else if (typeof errJson.message === 'string' && errJson.message) {
+          parsedErr = errJson.message;
+        } else if (typeof errJson.detail === 'string' && errJson.detail) {
+          parsedErr = errJson.detail;
+        }
       } catch {
         if (rawErr) parsedErr = `${parsedErr}: ${rawErr.slice(0, 150)}`;
       }
@@ -1418,22 +1455,72 @@ export async function handleStreamChat({
     let completionTokens = 0;
     let streamInBandError = '';
 
-    const reader = upstreamRes.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    if (useResponsesApi && contentType.includes('application/json')) {
+      try {
+        const json = await upstreamRes.json();
+        const extracted = extractResponsesPayload((json as any)?.response || json);
+        if (extracted.error) streamInBandError = extracted.error;
+        if (extracted.reasoning) {
+          fullReasoningContent += extracted.reasoning;
+          reply.raw.write(`data: ${JSON.stringify({ reasoning: extracted.reasoning, modelId })}\n\n`);
+        }
+        if (extracted.content) {
+          fullAssistantContent += extracted.content;
+          reply.raw.write(`data: ${JSON.stringify({ delta: extracted.content, modelId })}\n\n`);
+        }
+        promptTokens = extracted.promptTokens;
+        completionTokens = extracted.completionTokens;
+      } catch (err: any) {
+        streamInBandError = `解析 Responses API JSON 响应失败: ${err.message}`;
+      }
+    } else if (useResponsesApi) {
+      const parser = createResponsesStreamParser();
+      const applyResponsesChunk = (chunk: ResponsesStreamChunk) => {
+        if (chunk.error) streamInBandError = chunk.error;
+        if (chunk.reasoning) {
+          fullReasoningContent += chunk.reasoning;
+          reply.raw.write(`data: ${JSON.stringify({ reasoning: chunk.reasoning, modelId })}\n\n`);
+        }
+        if (chunk.delta) {
+          fullAssistantContent += chunk.delta;
+          reply.raw.write(`data: ${JSON.stringify({ delta: chunk.delta, modelId })}\n\n`);
+        }
+        if (chunk.promptTokens) promptTokens = chunk.promptTokens;
+        if (chunk.completionTokens) completionTokens = chunk.completionTokens;
+      };
 
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
+      const reader = upstreamRes.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
 
-      for (const line of lines) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          applyResponsesChunk(parser.feedLine(line));
+        }
+      }
+
+      if (buffer) {
+        applyResponsesChunk(parser.feedLine(buffer));
+      }
+      applyResponsesChunk(parser.flush());
+    } else {
+      const reader = upstreamRes.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      const processChatLine = (line: string) => {
         const trimmed = line.trim();
-        if (!trimmed || !trimmed.startsWith('data:')) continue;
-        if (trimmed === 'data: [DONE]') continue;
+        if (!trimmed || !trimmed.startsWith('data:')) return;
+        if (trimmed === 'data: [DONE]') return;
 
         try {
           const json = JSON.parse(trimmed.replace(/^data:\s*/, ''));
@@ -1442,12 +1529,12 @@ export async function handleStreamChat({
           if (json.error) {
             const errMsg = typeof json.error === 'string' ? json.error : json.error?.message || JSON.stringify(json.error);
             streamInBandError = errMsg;
-            continue;
+            return;
           }
 
           if (json.message && !json.choices) {
             streamInBandError = json.message;
-            continue;
+            return;
           }
 
           // Capture choices delta
@@ -1470,6 +1557,23 @@ export async function handleStreamChat({
         } catch {
           // ignore chunk parse errors
         }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+
+        for (const line of lines) {
+          processChatLine(line);
+        }
+      }
+
+      if (buffer) {
+        processChatLine(buffer);
       }
     }
 
